@@ -6,3 +6,6 @@ requests==2.34.2
 
 # ESP32 MicroPython 上傳與序列埠工具
 mpremote==1.29.0
+
+# Meshtastic LoRa USB 序列埠通知
+meshtastic==2.7.11

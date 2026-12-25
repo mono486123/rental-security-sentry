@@ -41,10 +41,15 @@ def judge_event(ground_truth: str, system_output: str) -> str:
     return "漏報"
 
 
+DEFAULT_CSV_PATH = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "test_results.csv")
+)
+
+
 class TestCsvLogger:
     """負責初始化與逐筆追加 CSV 測試紀錄。"""
 
-    def __init__(self, csv_path: str = "test_results.csv"):
+    def __init__(self, csv_path: str = DEFAULT_CSV_PATH):
         self.csv_path = csv_path
         self._ensure_header()
 

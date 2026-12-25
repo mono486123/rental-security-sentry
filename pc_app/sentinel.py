@@ -4,7 +4,7 @@
 - mvp  （12/23 最小可動版本）：單一訊號（YOLOv8 ONNX 偵測人）→ 判斷 → Shell 清楚印出狀態。
 - full （期末完整版，預設）：雙訊號融合（影像 + ESP32 太陽能板 ADC 輪詢／鍵盤模擬）→ LINE 推播（含冷卻）→ ESP32 聲光警報 → CSV 紀錄。
 
-模型檔預設直接讀取上層 ../yolov8n.onnx，不複製大檔案。
+模型檔預設直接讀取上兩層 ../../yolov8n.onnx，不複製大檔案。
 """
 
 import argparse
@@ -21,14 +21,41 @@ import numpy as np
 import onnxruntime as ort
 import requests
 
-from csv_logger import TestCsvLogger
+from csv_logger import DEFAULT_CSV_PATH, TestCsvLogger
 from fusion_rules import evaluate_state
 from line_notifier import LineNotifier
+from lora_notifier import LoraNotifier
 
-# 取得目前檔案所在資料夾（fix_new/），用來穩定計算相對路徑
+# 取得目前檔案所在資料夾（fix_new/pc_app/），用來穩定計算相對路徑
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ENV_PATH = os.path.join(BASE_DIR, ".env")
-DEFAULT_MODEL_PATH = os.path.normpath(os.path.join(BASE_DIR, "..", "yolov8n.onnx"))
+DEFAULT_MODEL_PATH = os.path.normpath(os.path.join(BASE_DIR, "..", "..", "yolov8n.onnx"))
+DEFAULT_ADC_THRESHOLD = 900  # 實測盒內暗處 0~581、強光直射 1151~1941，取保守值 900
+DEFAULT_CAMERA_FAIL_TIMEOUT_SEC = 5.0
+DEFAULT_CAMERA_RECONNECT_INTERVAL_SEC = 10.0
+DEFAULT_CAMERA_ALERT_COOLDOWN_SEC = 1800.0
+CAMERA_OFFLINE_MSG = "[系統] 鏡頭未連線，已降級為純防拆模式"
+CAMERA_RECOVERED_MSG = "[系統] 鏡頭已恢復連線"
+
+
+def _env_str(key: str, default: str) -> str:
+    """讀取環境變數；若未設定或為空字串，一律回退至預設值。"""
+    val = os.getenv(key)
+    if val is None or val.strip() == "":
+        return default
+    return val.strip()
+
+
+def _env_int(key: str, default: int) -> int:
+    """讀取整數環境變數；若未設定或為空字串，回退至預設值。"""
+    raw = _env_str(key, "")
+    return int(raw) if raw else int(default)
+
+
+def _env_float(key: str, default: float) -> float:
+    """讀取浮點數環境變數；若未設定或為空字串，回退至預設值。"""
+    raw = _env_str(key, "")
+    return float(raw) if raw else float(default)
 
 
 def load_env_file(env_path: str = DEFAULT_ENV_PATH) -> None:
@@ -54,6 +81,115 @@ def parse_video_source(source_str: str):
     """將 '0'、'1' 等純數字轉成整數（筆電鏡頭索引），其餘視為串流網址或影片檔路徑。"""
     s = str(source_str).strip()
     return int(s) if s.isdigit() else s
+
+
+def is_stream_source(source) -> bool:
+    """判斷是否為網路串流來源（HTTP / HTTPS / RTSP）。"""
+    return isinstance(source, str) and source.lower().startswith(("http://", "https://", "rtsp://"))
+
+
+def open_video_capture(source):
+    """嘗試開啟影像來源；失敗時釋放資源並回傳 None。"""
+    cap = cv2.VideoCapture(source)
+    if is_stream_source(source):
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if not cap.isOpened():
+        cap.release()
+        return None
+    return cap
+
+
+class CameraReconnector:
+    """離線期間以背景執行緒定期嘗試重連攝影機，避免阻塞防拆輪詢與主迴圈。"""
+
+    def __init__(self, source, interval_sec: float = DEFAULT_CAMERA_RECONNECT_INTERVAL_SEC):
+        self.source = source
+        self.interval_sec = float(interval_sec)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._reconnecting = False
+        self._last_attempt_time = 0.0
+        self._ready = None
+
+    def reset_timer(self, now: float = None) -> None:
+        """重設重連計時器（從現在起等待一個 interval_sec 後再嘗試）。"""
+        with self._lock:
+            self._last_attempt_time = time.time() if now is None else now
+
+    def trigger_if_due(self, now: float = None) -> bool:
+        """若距離上次嘗試已達間隔且目前無重連執行緒，啟動背景重連。"""
+        current = time.time() if now is None else now
+        with self._lock:
+            if self._stop_event.is_set() or self._reconnecting or self._ready is not None:
+                return False
+            if (current - self._last_attempt_time) < self.interval_sec:
+                return False
+            self._last_attempt_time = current
+            self._reconnecting = True
+
+        threading.Thread(target=self._attempt_reconnect, daemon=True).start()
+        return True
+
+    def take_ready(self):
+        """取得已成功恢復連線的 (cap, first_frame)；若尚未就緒則回傳 None。"""
+        with self._lock:
+            ready = self._ready
+            self._ready = None
+            return ready
+
+    def stop(self) -> None:
+        """停止重連並釋放尚未取走的 VideoCapture。"""
+        self._stop_event.set()
+        with self._lock:
+            if self._ready is not None:
+                cap, _ = self._ready
+                self._ready = None
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    def _attempt_reconnect(self) -> None:
+        cap = None
+        try:
+            cap = open_video_capture(self.source)
+            if cap is None:
+                return
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                cap.release()
+                cap = None
+                return
+            with self._lock:
+                if self._stop_event.is_set():
+                    cap.release()
+                    cap = None
+                    return
+                if self._ready is not None:
+                    old_cap, _ = self._ready
+                    old_cap.release()
+                self._ready = (cap, frame)
+                cap = None
+        except Exception:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+        finally:
+            with self._lock:
+                self._reconnecting = False
+
+
+def send_camera_status_notification(
+    line_notifier: LineNotifier,
+    lora_notifier: LoraNotifier,
+    message: str,
+) -> None:
+    """透過終端機、LINE 與 LoRa 發送鏡頭離線／恢復系統通知（不影響警報冷卻）。"""
+    print(message)
+    line_notifier.notify(message, async_mode=True)
+    lora_notifier.notify(message, async_mode=True)
 
 
 def letterbox(img: np.ndarray, new_shape=(640, 640), color=(114, 114, 114)) -> np.ndarray:
@@ -235,7 +371,13 @@ def discover_esp32_ip(
 class Esp32AdcPoller:
     """背景定期輪詢 ESP32 GET /adc，並比對門檻得出 light_tamper。"""
 
-    def __init__(self, esp32_ip: str, adc_threshold: int = 400, poll_interval: float = 0.25, timeout: float = 0.8):
+    def __init__(
+        self,
+        esp32_ip: str,
+        adc_threshold: int = DEFAULT_ADC_THRESHOLD,
+        poll_interval: float = 0.25,
+        timeout: float = 0.8,
+    ):
         self.esp32_ip = normalize_esp32_ip(esp32_ip)
         self.adc_threshold = int(adc_threshold)
         self.poll_interval = float(poll_interval)
@@ -319,50 +461,56 @@ def send_esp32_alert_async(esp32_ip: str, high_risk: bool = False) -> None:
 
 
 def build_args():
-    """解析 CLI 參數；未指定時優先使用 .env／環境變數，最後使用預設值。"""
+    """解析 CLI 參數；未指定時優先使用 .env／環境變數，留空或未設時使用預設值。"""
     parser = argparse.ArgumentParser(description="租屋處出門哨兵")
     parser.add_argument(
         "--mode",
         choices=["mvp", "full"],
-        default=os.getenv("RUN_MODE", "full"),
+        default=_env_str("RUN_MODE", "full"),
         help="mvp=12/23單訊號最小可動版；full=期末雙訊號融合版（預設）",
     )
     parser.add_argument(
         "--source",
-        default=os.getenv("VIDEO_SOURCE", "0"),
+        default=_env_str("VIDEO_SOURCE", "0"),
         help="影像來源：筆電鏡頭索引(0)、手機串流網址(http://...) 或測試影片路徑",
     )
     parser.add_argument(
         "--model",
-        default=os.getenv("MODEL_PATH", DEFAULT_MODEL_PATH),
-        help="YOLOv8 ONNX 模型路徑（預設 ../yolov8n.onnx）",
+        default=_env_str("MODEL_PATH", DEFAULT_MODEL_PATH),
+        help="YOLOv8 ONNX 模型路徑（預設 ../../yolov8n.onnx）",
     )
     parser.add_argument(
         "--conf",
         type=float,
-        default=float(os.getenv("PERSON_CONF_THRESHOLD", "0.35")),
+        default=_env_float("PERSON_CONF_THRESHOLD", 0.35),
         help="人體偵測信心度門檻（預設 0.35，可由 .env 的 PERSON_CONF_THRESHOLD 覆蓋）",
     )
     parser.add_argument(
         "--cooldown",
         type=float,
-        default=float(os.getenv("ALERT_COOLDOWN_SEC", "2.0")),
+        default=_env_float("ALERT_COOLDOWN_SEC", 2.0),
         help="推播與警報冷卻時間（秒，預設 2.0，可由 .env 的 ALERT_COOLDOWN_SEC 覆蓋）",
     )
     parser.add_argument(
+        "--camera-alert-cooldown",
+        type=float,
+        default=_env_float("CAMERA_ALERT_COOLDOWN_SEC", DEFAULT_CAMERA_ALERT_COOLDOWN_SEC),
+        help="鏡頭離線提醒獨立冷卻時間（秒，預設 1800，可由 .env 的 CAMERA_ALERT_COOLDOWN_SEC 覆蓋）",
+    )
+    parser.add_argument(
         "--esp32-ip",
-        default=os.getenv("ESP32_IP", ""),
+        default=_env_str("ESP32_IP", ""),
         help="實體 ESP32 IP（留空則保留鍵盤 l 鍵模擬模式，不發送 HTTP）",
     )
     parser.add_argument(
         "--adc-threshold",
         type=int,
-        default=int(os.getenv("ADC_THRESHOLD", "400")),
-        help="ESP32 太陽能板 ADC 受光防拆門檻（預設 400，可由 .env 的 ADC_THRESHOLD 覆蓋）",
+        default=_env_int("ADC_THRESHOLD", DEFAULT_ADC_THRESHOLD),
+        help="ESP32 太陽能板 ADC 受光防拆門檻（預設 900，可由 .env 的 ADC_THRESHOLD 覆蓋）",
     )
     parser.add_argument(
         "--csv",
-        default=os.getenv("CSV_LOG_PATH", os.path.join(BASE_DIR, "test_results.csv")),
+        default=_env_str("CSV_LOG_PATH", DEFAULT_CSV_PATH),
         help="CSV 測試紀錄檔輸出路徑（預設 fix_new/test_results.csv）",
     )
     parser.add_argument(
@@ -403,29 +551,32 @@ def main() -> None:
 
     if not os.path.exists(args.model):
         print(f"[錯誤] 找不到模型檔：{args.model}")
-        print("請確認上層目錄存在 yolov8n.onnx，或用 --model 指定路徑。")
+        print("請確認上兩層目錄存在 yolov8n.onnx（../../yolov8n.onnx），或用 --model 指定路徑。")
         return
 
     session = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
 
-    source = parse_video_source(args.source)
-    cap = cv2.VideoCapture(source)
-    if isinstance(source, str) and source.startswith("http"):
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-    if not cap.isOpened():
-        print(f"[錯誤] 無法開啟影像來源：{args.source}")
-        return
-
     notifier = LineNotifier(cooldown_sec=args.cooldown)
+    lora_notifier = LoraNotifier()
+    # 鏡頭系統狀態使用獨立實例，避免與人員／防拆警報冷卻時間互相影響
+    camera_line_notifier = LineNotifier(cooldown_sec=0.0)
+    camera_lora_notifier = LoraNotifier(cooldown_sec=0.0)
+    camera_lora_notifier._send_lock = lora_notifier._send_lock
     logger = TestCsvLogger(args.csv) if args.mode == "full" else None
     esp32_ip = normalize_esp32_ip(args.esp32_ip)
     adc_poller = None
 
     if args.mode == "full":
         mode_text = "dry_run（未設定 LINE 金鑰，僅 Shell 印出）" if notifier.dry_run else "已啟用 LINE Messaging API"
+        lora_text = (
+            f"已啟用（{lora_notifier.port}, ch={lora_notifier.channel_index}, 冷卻={lora_notifier.cooldown_sec}s）"
+            if lora_notifier.enabled
+            else "已停用（LORA_ENABLED=false）"
+        )
         print(f"LINE 狀態: {mode_text}")
+        print(f"LoRa 狀態: {lora_text}")
+        print(f"鏡頭離線提醒冷卻: {args.camera_alert_cooldown:.0f}s | 背景重連間隔: {DEFAULT_CAMERA_RECONNECT_INTERVAL_SEC:.0f}s")
         print(f"CSV 紀錄: {args.csv}")
         if esp32_ip:
             esp32_ip = discover_esp32_ip(esp32_ip)
@@ -439,6 +590,22 @@ def main() -> None:
     else:
         print("MVP 模式操作按鍵: [q] 退出")
 
+    source = parse_video_source(args.source)
+    is_local_video_file = isinstance(source, str) and not is_stream_source(source) and os.path.isfile(source)
+    reconnector = CameraReconnector(source=source, interval_sec=DEFAULT_CAMERA_RECONNECT_INTERVAL_SEC)
+    cap = open_video_capture(source)
+
+    camera_offline = False
+    camera_fail_start = None
+    last_camera_alert_time = 0.0
+
+    if cap is None:
+        now = time.time()
+        camera_offline = True
+        last_camera_alert_time = now
+        reconnector.reset_timer(now)
+        send_camera_status_notification(camera_line_notifier, camera_lora_notifier, CAMERA_OFFLINE_MSG)
+
     # 模擬模式使用的狀態；若已啟用 ESP32 ADC 輪詢，則由 adc_poller 即時覆蓋
     light_tamper = False
     current_adc = None
@@ -449,49 +616,92 @@ def main() -> None:
 
     try:
         while True:
-            # 針對 HTTP 串流主動丟棄舊幀，降低畫面延遲
-            if isinstance(source, str) and source.startswith("http"):
-                cap.grab()
+            now = time.time()
+            frame = None
 
-            ret, frame = cap.read()
-            if not ret:
-                # 若是測試影片檔播完，直接結束
-                if isinstance(source, str) and not source.startswith("http"):
-                    print("測試影片播放完畢。")
-                    break
-                time.sleep(0.01)
-                continue
+            if camera_offline:
+                # 離線期間每隔 CAMERA_ALERT_COOLDOWN_SEC 重複提醒一次（獨立冷卻）
+                if (now - last_camera_alert_time) >= args.camera_alert_cooldown:
+                    last_camera_alert_time = now
+                    send_camera_status_notification(camera_line_notifier, camera_lora_notifier, CAMERA_OFFLINE_MSG)
 
-            person_detected, max_conf = detect_person(session, input_name, frame, args.conf)
+                # 背景嘗試重連攝影機，成功即自動切回完整模式並重置離線提醒計時器
+                reconnector.trigger_if_due(now)
+                ready = reconnector.take_ready()
+                if ready is not None:
+                    cap, frame = ready
+                    camera_offline = False
+                    camera_fail_start = None
+                    last_camera_alert_time = 0.0
+                    send_camera_status_notification(camera_line_notifier, camera_lora_notifier, CAMERA_RECOVERED_MSG)
+            else:
+                # 針對網路串流主動丟棄舊幀，降低畫面延遲
+                if is_stream_source(source):
+                    cap.grab()
+
+                ret, read_frame = cap.read()
+                if not ret or read_frame is None:
+                    # 僅針對實際存在的本地測試影片檔在播畢時結束
+                    if is_local_video_file:
+                        print("測試影片播放完畢。")
+                        break
+                    fail_now = time.time()
+                    if camera_fail_start is None:
+                        camera_fail_start = fail_now
+                    elif (fail_now - camera_fail_start) >= DEFAULT_CAMERA_FAIL_TIMEOUT_SEC:
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        cap = None
+                        camera_offline = True
+                        camera_fail_start = None
+                        last_camera_alert_time = fail_now
+                        reconnector.reset_timer(fail_now)
+                        send_camera_status_notification(camera_line_notifier, camera_lora_notifier, CAMERA_OFFLINE_MSG)
+                else:
+                    camera_fail_start = None
+                    frame = read_frame
+
+            if frame is not None:
+                person_detected, max_conf = detect_person(session, input_name, frame, args.conf)
+            else:
+                person_detected, max_conf = False, 0.0
+
             now = time.time()
 
             if args.mode == "mvp":
                 # 12/23 最小可動版：單一訊號 → 判斷 → Shell 清楚印出
-                status_text = "有人" if person_detected else "正常"
-                color = (0, 0, 255) if person_detected else (0, 200, 0)
+                status_text = "鏡頭離線" if camera_offline else ("有人" if person_detected else "正常")
+                color = (0, 165, 255) if camera_offline else ((0, 0, 255) if person_detected else (0, 200, 0))
                 if (now - last_print_time) >= 1.0 or (person_detected and status_text != last_state_code):
                     print(f"[MVP] 狀態: {status_text} | person_detected={person_detected} | conf={max_conf:.2f} (門檻 {args.conf})")
                     last_print_time = now
                     last_state_code = status_text
-                overlay_line1 = f"MVP: {'PERSON' if person_detected else 'NORMAL'} ({max_conf:.2f})"
+                overlay_line1 = (
+                    "MVP: CAMERA OFFLINE (RECONNECTING)"
+                    if camera_offline
+                    else f"MVP: {'PERSON' if person_detected else 'NORMAL'} ({max_conf:.2f})"
+                )
                 overlay_line2 = f"Threshold: {args.conf:.2f} | [q] Quit"
                 current_label = status_text
             else:
                 if adc_poller is not None:
                     light_tamper, current_adc, esp32_connected = adc_poller.get_status()
 
-                # 期末完整版：雙訊號融合 → 通知（LINE + 選配 ESP32 聲光）
+                # 期末完整版：雙訊號融合 → 通知（純防拆模式下 person_detected=False，仍可正常觸發 TAMPER_ONLY）
                 state = evaluate_state(person_detected, light_tamper)
                 current_label = state["label"]
                 color = (0, 200, 0) if state["code"] == "NORMAL" else (0, 0, 255)
 
-                adc_info = f" | adc={current_adc}({ 'OK' if esp32_connected else 'OFFLINE' })" if adc_poller is not None else ""
+                adc_info = f" | adc={current_adc}({'OK' if esp32_connected else 'OFFLINE'})" if adc_poller is not None else ""
+                cam_info = " | cam=OFFLINE(純防拆)" if camera_offline else ""
 
                 # 狀態改變或每 1.0 秒於 Shell 印出目前狀態，方便 Demo 與除錯
                 if state["code"] != last_state_code or (now - last_print_time) >= 1.0:
                     print(
                         f"[狀態] {state['label']} ({state['code']}) | "
-                        f"person={person_detected}({max_conf:.2f}) | light_tamper={light_tamper}{adc_info}"
+                        f"person={person_detected}({max_conf:.2f}) | light_tamper={light_tamper}{adc_info}{cam_info}"
                     )
                     last_print_time = now
                     last_state_code = state["code"]
@@ -509,13 +719,23 @@ def main() -> None:
                         f"{state['message']}"
                     )
                     notifier.notify(alert_msg, async_mode=True)
+                    lora_tamper_info = (
+                        f"tamper={light_tamper}(ADC={current_adc})"
+                        if adc_poller is not None
+                        else f"tamper={light_tamper}(sim)"
+                    )
+                    lora_msg = f"【哨兵警報】{state['label']} | person={person_detected}({max_conf:.2f}) | {lora_tamper_info}"
+                    lora_notifier.notify(lora_msg, status=state["code"], async_mode=True)
 
                     # 若有填寫實體 ESP32 IP，依冷卻時間非同步發送 /alert（高風險附加 ?level=high 雙響）
                     if esp32_ip and (now - last_esp32_time) >= args.cooldown:
                         send_esp32_alert_async(esp32_ip, high_risk=(state["code"] == "HIGH_RISK"))
                         last_esp32_time = now
 
-                overlay_line1 = f"{state['code']} | conf={max_conf:.2f} (thr={args.conf:.2f})"
+                if camera_offline:
+                    overlay_line1 = f"CAM OFFLINE (TAMPER ONLY) | {state['code']}"
+                else:
+                    overlay_line1 = f"{state['code']} | conf={max_conf:.2f} (thr={args.conf:.2f})"
                 if adc_poller is not None:
                     adc_text = f"{current_adc}" if current_adc is not None else "--"
                     conn_text = "OK" if esp32_connected else "ERR"
@@ -527,25 +747,32 @@ def main() -> None:
                     overlay_line2 = f"light_tamper={'ON' if light_tamper else 'OFF'} | [l]Toggle [r]CSV [q]Quit"
 
             if not args.no_gui:
-                cv2.putText(frame, overlay_line1, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
-                cv2.putText(frame, overlay_line2, (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
-                cv2.imshow("Rental Sentinel (fix_new)", frame)
+                display_frame = frame if frame is not None else np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(display_frame, overlay_line1, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
+                cv2.putText(display_frame, overlay_line2, (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+                cv2.imshow("Rental Sentinel (fix_new)", display_frame)
+                key = cv2.waitKey(50 if frame is None else 1) & 0xFF
+            else:
+                key = 255
+                if frame is None:
+                    time.sleep(0.05)
 
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
-                    break
-                elif key == ord("l") and args.mode == "full":
-                    if adc_poller is not None:
-                        print("[提示] 目前已啟用實體 ESP32 ADC 輪詢，停用鍵盤模擬切換。")
-                    else:
-                        light_tamper = not light_tamper
-                        print(f"[鍵盤模擬] light_tamper 已切換為: {light_tamper}")
-                elif key == ord("r") and args.mode == "full" and logger is not None:
-                    record_csv_interactive(logger, current_label)
+            if key == ord("q"):
+                break
+            elif key == ord("l") and args.mode == "full":
+                if adc_poller is not None:
+                    print("[提示] 目前已啟用實體 ESP32 ADC 輪詢，停用鍵盤模擬切換。")
+                else:
+                    light_tamper = not light_tamper
+                    print(f"[鍵盤模擬] light_tamper 已切換為: {light_tamper}")
+            elif key == ord("r") and args.mode == "full" and logger is not None:
+                record_csv_interactive(logger, current_label)
     finally:
+        reconnector.stop()
         if adc_poller is not None:
             adc_poller.stop()
-        cap.release()
+        if cap is not None:
+            cap.release()
         if not args.no_gui:
             cv2.destroyAllWindows()
 
