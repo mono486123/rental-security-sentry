@@ -488,8 +488,8 @@ def build_args():
     parser.add_argument(
         "--cooldown",
         type=float,
-        default=_env_float("ALERT_COOLDOWN_SEC", 2.0),
-        help="推播與警報冷卻時間（秒，預設 2.0，可由 .env 的 ALERT_COOLDOWN_SEC 覆蓋）",
+        default=_env_float("ALERT_COOLDOWN_SEC", 8.0),
+        help="推播與警報冷卻時間（秒，預設 8.0，可由 .env 的 ALERT_COOLDOWN_SEC 覆蓋）",
     )
     parser.add_argument(
         "--camera-alert-cooldown",
@@ -536,7 +536,8 @@ def record_csv_interactive(logger: TestCsvLogger, system_label: str) -> None:
         system_output=system_label,
         note=note,
     )
-    print(f"[CSV 已寫入] {row['時間']} | {row['受測者代號']} | 答案={row['標準答案']} | 輸出={row['系統輸出']} | 判定={row['判定結果(對/漏報/誤報)']}\n")
+    if row is not None:
+        print(f"[CSV 已寫入] {row['時間']} | {row['受測者代號']} | 答案={row['標準答案']} | 輸出={row['系統輸出']} | 判定={row['判定結果(對/漏報/誤報)']}\n")
 
 
 def main() -> None:
@@ -554,8 +555,13 @@ def main() -> None:
         print("請確認上兩層目錄存在 yolov8n.onnx（../../yolov8n.onnx），或用 --model 指定路徑。")
         return
 
-    session = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
-    input_name = session.get_inputs()[0].name
+    try:
+        session = ort.InferenceSession(args.model, providers=["CPUExecutionProvider"])
+        input_name = session.get_inputs()[0].name
+    except Exception as exc:
+        print(f"[錯誤] 無法載入 ONNX 模型（{args.model}）：{exc}")
+        print("請檢查 yolov8n.onnx 是否完整存在，或使用 --model <路徑> 指定其他模型檔。")
+        return
 
     notifier = LineNotifier(cooldown_sec=args.cooldown)
     lora_notifier = LoraNotifier()

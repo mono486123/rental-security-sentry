@@ -28,7 +28,7 @@ def _load_env_file(env_path: str = DEFAULT_ENV_PATH) -> None:
                 os.environ[key] = value
 
 
-def _parse_bool(raw: str, default: bool = True) -> bool:
+def _parse_bool(raw: str, default: bool = False) -> bool:
     """將環境變數文字轉為布林值；空值或無法辨識時回退預設值。"""
     if raw is None:
         return default
@@ -76,7 +76,7 @@ class LoraNotifier:
         Args:
             port: 序列埠名稱（未傳入則讀取 LORA_PORT，預設 COM6）。
             channel_index: Meshtastic 頻道索引（未傳入則讀取 LORA_CHANNEL_INDEX，預設 0）。
-            enabled: 是否啟用 LoRa 推播（未傳入則讀取 LORA_ENABLED，預設 True）。
+            enabled: 是否啟用 LoRa 推播（未傳入則讀取 LORA_ENABLED，預設 False）。
             cooldown_sec: 兩次發送之間的最小間隔秒數（未傳入則讀取 LORA_COOLDOWN_SEC，預設 30）。
             env_path: .env 設定檔路徑（預設 pc_app/.env）。
         """
@@ -93,7 +93,7 @@ class LoraNotifier:
         if enabled is not None:
             self.enabled = bool(enabled)
         else:
-            self.enabled = _parse_bool(os.getenv("LORA_ENABLED"), True)
+            self.enabled = _parse_bool(os.getenv("LORA_ENABLED"), False)
 
         if cooldown_sec is not None:
             self.cooldown_sec = float(cooldown_sec)

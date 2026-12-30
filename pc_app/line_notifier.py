@@ -15,7 +15,7 @@ LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 class LineNotifier:
     """負責發送 LINE Push Message 並控制冷卻時間。"""
 
-    def __init__(self, cooldown_sec: float = 2.0, token: str = None, user_id: str = None):
+    def __init__(self, cooldown_sec: float = 8.0, token: str = None, user_id: str = None):
         """初始化推播器。
 
         Args:

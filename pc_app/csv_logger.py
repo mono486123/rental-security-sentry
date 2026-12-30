@@ -61,9 +61,12 @@ class TestCsvLogger:
 
         need_header = (not os.path.exists(self.csv_path)) or (os.path.getsize(self.csv_path) == 0)
         if need_header:
-            with open(self.csv_path, mode="w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.writer(f)
-                writer.writerow(FIELDNAMES)
+            try:
+                with open(self.csv_path, mode="w", newline="", encoding="utf-8-sig") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(FIELDNAMES)
+            except PermissionError:
+                print("[CSV 警告] 無法寫入 CSV，請先關閉 Excel 後再按 r 重試")
 
     def log_row(
         self,
@@ -95,8 +98,12 @@ class TestCsvLogger:
             "備註": note.strip(),
         }
 
-        with open(self.csv_path, mode="a", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
-            writer.writerow(row)
+        try:
+            with open(self.csv_path, mode="a", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+                writer.writerow(row)
+        except PermissionError:
+            print("[CSV 警告] 無法寫入 CSV，請先關閉 Excel 後再按 r 重試")
+            return None
 
         return row
